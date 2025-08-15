@@ -1,89 +1,92 @@
 package main
 
 import (
-	"encoding/json"
-	"log"
-	"os"
+    "encoding/json"
+    "log"
+    "os"
 
-	"github.com/IBM/sarama"
-	"github.com/gofiber/fiber/v2"
+    "github.com/IBM/sarama"
+    "github.com/gofiber/fiber/v2"
 )
 
 type Comment struct {
-	Text string `formt:"text" json:"text"`
+    Text string `json:"text"`
 }
 
 func main() {
-	app := fiber.New()
-	api := app.Group("/api/v1")
-	api.Post("/comments", createComment)
-	app.Listen(":3000")
+    app := fiber.New()
+    api := app.Group("/api/v1")
+    api.Post("/comments", createCommentHandler)
+    log.Fatal(app.Listen(":3000"))
 }
 
-func ConnectProducer(brokerURLs []string) (sarama.SyncProducer, error) {
-	config := sarama.NewConfig()
-	config.Producer.Return.Successes = true
-	config.Producer.RequiredAcks = sarama.WaitForAll
-	config.Producer.Retry.Max = 5
-
-	conn, err := sarama.NewSyncProducer(brokerURLs, config)
-	if err != nil {
-		return nil, err
-	}
-	return conn, nil
+func getBrokerURLs() []string {
+    brokerURL := os.Getenv("KAFKA_BROKER_URL")
+    if brokerURL == "" {
+        brokerURL = "broker:9092"
+    }
+    return []string{brokerURL}
 }
 
-func PushCommentToQueue(topic string, message []byte) error {
-	brokerURLs := os.Getenv("KAFKA_BROKER_URL")
-	if brokerURLs == "" {
-		brokerURLs = "broker:9092" // default for Docker
-	}
-
-	producer, err := ConnectProducer([]string{brokerURLs})
-	if err != nil {
-		return err
-	}
-	defer producer.Close()
-	msg := &sarama.ProducerMessage{
-		Topic: topic,
-		Value: sarama.StringEncoder(message),
-	}
-
-	partition, offset, err := producer.SendMessage(msg)
-	if err != nil {
-		return err
-	}
-
-	log.Printf("Message is stored in topic(%s)/partition(%d)/offset(%d)\n", topic, partition, offset)
-	return nil
+func newSyncProducer(brokers []string) (sarama.SyncProducer, error) {
+    config := sarama.NewConfig()
+    config.Producer.Return.Successes = true
+    config.Producer.RequiredAcks = sarama.WaitForAll
+    config.Producer.Retry.Max = 5
+    return sarama.NewSyncProducer(brokers, config)
 }
 
-func createComment(c *fiber.Ctx) error {
-	cmt := new(Comment)
-	if err := c.BodyParser(cmt); err != nil {
-		log.Println(err)
-		c.Status(400).JSON(&fiber.Map{
-			"success": false,
-			"message": err,
-		})
-		return err
-	}
+func pushCommentToKafka(topic string, message []byte) error {
+    producer, err := newSyncProducer(getBrokerURLs())
+    if err != nil {
+        return err
+    }
+    defer producer.Close()
 
-	cmtInBytes, err := json.Marshal(cmt)
-	if err != nil {
-		c.Status(500).JSON(&fiber.Map{
-			"success": false,
-			"message": "Error adding comment",
-		})
-	}
+    msg := &sarama.ProducerMessage{
+        Topic: topic,
+        Value: sarama.ByteEncoder(message),
+    }
 
-	PushCommentToQueue("comments", cmtInBytes)
+    partition, offset, err := producer.SendMessage(msg)
+    if err != nil {
+        return err
+    }
 
-	c.JSON(&fiber.Map{
-		"success": true,
-		"message": "Comment pushed successfully",
-		"comment": cmt,
+    log.Printf("Message stored in topic(%s)/partition(%d)/offset(%d)", topic, partition, offset)
+    return nil
+}
+
+func createCommentHandler(c *fiber.Ctx) error {
+    var cmt Comment
+    if err := c.BodyParser(&cmt); err != nil {
+        log.Println("Body parse error:", err)
+        return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{
+            "success": false,
+            "message": "Invalid request body",
+        })
+    }
+
+    cmtBytes, err := json.Marshal(&cmt)
+    if err != nil {
+        log.Println("JSON marshal error:", err)
+        return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+            "success": false,
+            "message": "Error processing comment",
+        })
+    }
+
+    if err := pushCommentToKafka("comments", cmtBytes); err != nil {
+        log.Println("Kafka push error:", err)
+        return c.Status(fiber.StatusInternalServerError).JSON(fiber.Map{
+            "success": false,
+            "message": "Failed to push comment to Kafka",
+        })
+    }
+
+    return c.JSON(fiber.Map{
+        "success": true,
+        "message": "Comment pushed successfully",
+        "comment": cmt,
 	})
-
-	return err
 }
