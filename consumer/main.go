@@ -1,67 +1,120 @@
 package main
 
 import (
-	"log"
-	"os"
-	"os/signal"
-	"syscall"
+    "context"
+    "errors"
+    "log"
+    "os"
+    "os/signal"
+    "strings"
+    "sync"
+    "syscall"
 
-	"github.com/IBM/sarama"
+    "github.com/IBM/sarama"
 )
 
-func main() {
-	topic := "comments"
-
-	brokerURL := os.Getenv("KAFKA_BROKER_URL")
-	if brokerURL == "" {
-		brokerURL = "broker:9092" // default for Docker
-	}
-	worker, err := connectConsumer([]string{brokerURL})
-	if err != nil {
-		panic(err)
-	}
-
-	consumer, err := worker.ConsumePartition(topic, 0, sarama.OffsetOldest)
-	if err != nil {
-		panic(err)
-	}
-
-	log.Println("Consumer started")
-	sigChan := make(chan os.Signal, 1)
-	signal.Notify(sigChan, syscall.SIGINT, syscall.SIGTERM)
-
-	msgCount := 0
-
-	doneChan := make(chan struct{})
-
-	go func(){
-		for {
-			select {
-			case err := <-consumer.Errors():
-				log.Println(err)
-			case msg := <-consumer.Messages():
-				msgCount++
-				log.Printf("Recived message Count: %d | Topic(%s) | Message(%s)", msgCount, topic, string(msg.Value))
-			case <-sigChan:
-				log.Println("Gracefull shutdown")
-				doneChan <- struct{}{}
-			}
-		}
-	}()
-
-	<-doneChan
-	log.Println("Processed ", msgCount, "messages")
-	if err := worker.Close(); err != nil {
-		panic(err)
-	}
+type ConsumerGroupConfig struct {
+    Brokers []string
+    Topics  []string
+    Group   string
 }
 
-func connectConsumer(brokerURLs []string) (sarama.Consumer, error) {
-	config := sarama.NewConfig()
-	config.Consumer.Return.Errors = true
-	conn, err := sarama.NewConsumer(brokerURLs, config)
-	if err != nil {
-		return nil, err
-	}
-	return conn, nil
+func NewConsumerGroupConfig(brokers, topics, group string) *ConsumerGroupConfig {
+    if brokers == "" || topics == "" || group == "" {
+        log.Fatal("Missing config: brokers, topics, or group")
+    }
+    return &ConsumerGroupConfig{
+        Brokers: strings.Split(brokers, ","),
+        Topics:  strings.Split(topics, ","),
+        Group:   group,
+    }
+}
+
+func (c *ConsumerGroupConfig) NewSaramaConsumerGroup() (sarama.ConsumerGroup, error) {
+    config := sarama.NewConfig()
+    config.Consumer.Return.Errors = true
+    config.Consumer.Group.Rebalance.GroupStrategies = []sarama.BalanceStrategy{sarama.NewBalanceStrategyRoundRobin()}
+    return sarama.NewConsumerGroup(c.Brokers, c.Group, config)
+}
+
+type Consumer struct {
+    ready chan struct{}
+}
+
+func (c *Consumer) Setup(sarama.ConsumerGroupSession) error {
+    close(c.ready)
+    return nil
+}
+
+func (c *Consumer) Cleanup(sarama.ConsumerGroupSession) error {
+    return nil
+}
+
+func (c *Consumer) ConsumeClaim(session sarama.ConsumerGroupSession, claim sarama.ConsumerGroupClaim) error {
+    for {
+        select {
+        case message, ok := <-claim.Messages():
+            if !ok {
+                return nil
+            }
+            log.Printf("Message claimed: value=%s, timestamp=%v, topic=%s", string(message.Value), message.Timestamp, message.Topic)
+            session.MarkMessage(message, "")
+        case <-session.Context().Done():
+            return nil
+        }
+    }
+}
+
+func main() {
+    log.Println("Starting the consumer...")
+
+    brokerURL := os.Getenv("KAFKA_BROKER_URL")
+    if brokerURL == "" {
+        brokerURL = "broker:9092"
+    }
+
+    cfg := NewConsumerGroupConfig(brokerURL, "comments", "consumer-group-1")
+    client, err := cfg.NewSaramaConsumerGroup()
+    if err != nil {
+        log.Fatalf("Failed to create consumer group: %v", err)
+    }
+    defer func() {
+        if err := client.Close(); err != nil {
+            log.Printf("Error closing client: %v", err)
+        }
+    }()
+
+    consumer := &Consumer{ready: make(chan struct{})}
+    ctx, cancel := context.WithCancel(context.Background())
+    wg := &sync.WaitGroup{}
+    wg.Add(1)
+
+    go func() {
+        defer wg.Done()
+        for {
+            if err := client.Consume(ctx, cfg.Topics, consumer); err != nil && !errors.Is(err, sarama.ErrClosedConsumerGroup) {
+                log.Printf("Error from consumer: %v", err)
+            }
+            if ctx.Err() != nil {
+                return
+            }
+            consumer.ready = make(chan struct{})
+        }
+    }()
+
+    <-consumer.ready
+    log.Println("Consumer up and running")
+
+    sigterm := make(chan os.Signal, 1)
+    signal.Notify(sigterm, syscall.SIGINT, syscall.SIGTERM)
+
+    select {
+    case <-sigterm:
+        log.Println("Terminating: received signal")
+    case <-ctx.Done():
+        log.Println("Terminating: context cancelled")
+    }
+
+    cancel()
+    wg.Wait()
 }
